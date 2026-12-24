@@ -268,11 +268,41 @@ class NPUModelRunner(GPUModelRunner):
             )
             and not self.model_config.enforce_eager
         )
-        self.eplb = AscendEPLBController(
-            parallel_config,
-            device,
-            self.ascend_config.eplb_config if parallel_config.enable_eplb else None,
-        )
+        # Backend switch: policy="omni" hands both dynamic and static EPLB to
+        # the independently installed omni_placement.v2 backend. Every other
+        # policy keeps the original Ascend controller unchanged.
+        if parallel_config.enable_eplb and parallel_config.eplb_config.policy == "omni":
+            omni_mode = self.ascend_config.eplb_config.mode
+            if omni_mode == "static":
+                from omni_placement.v2.static_runtime import (
+                    OmniStaticEPLBController,
+                )
+
+                self.eplb = OmniStaticEPLBController(
+                    parallel_config,
+                    device,
+                    self.ascend_config.eplb_config,
+                )
+            else:
+                from omni_placement.v2.mrv2 import OmniEPLBController
+
+                self.eplb = OmniEPLBController(
+                    parallel_config,
+                    device,
+                    self.ascend_config.eplb_config,
+                )
+            logger.info(
+                "[omni_eplb] ENABLED: policy=omni mode=%s backend=omni_placement.v2 device=%s num_redundant_experts=%s",
+                omni_mode,
+                device,
+                getattr(parallel_config.eplb_config, "num_redundant_experts", None),
+            )
+        else:
+            self.eplb = AscendEPLBController(
+                parallel_config,
+                device,
+                self.ascend_config.eplb_config if parallel_config.enable_eplb else None,
+            )
 
         self.update_stream = None
         if self.compilation_config.cudagraph_mode.has_full_cudagraphs():
@@ -1211,6 +1241,9 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
         self.eplb.set_batch_phase(batch_req_state.has_prefill)
+        note_batch_composition = getattr(self.eplb, "note_batch_composition", None)
+        if note_batch_composition is not None:
+            note_batch_composition(batch_req_state.is_prefilling_np)
 
         # Graph dispatch may classify a PD prompt-tail step as decode, but
         # its input still comes from all_token_ids rather than sampled tokens.

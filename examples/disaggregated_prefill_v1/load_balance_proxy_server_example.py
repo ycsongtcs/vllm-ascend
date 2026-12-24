@@ -1520,6 +1520,39 @@ async def reset_prefix_cache(request: Request):
     return Response(status_code=200)
 
 
+async def _broadcast_profile(path: str, request: Request) -> Response:
+    """Fan out profiler control to every backend; bench hits the proxy only."""
+    runtime = get_runtime()
+    await runtime.sync_clients()
+    snapshot = runtime.scheduler.get_snapshot()
+    backends = [(ServerRole.PREFILL, server) for server in snapshot["prefill_instances"]] + [
+        (ServerRole.DECODE, server) for server in snapshot["decode_instances"]
+    ]
+    failures: list[str] = []
+    for role, server in backends:
+        base_url = build_server_url(server["host"], server["port"])
+        try:
+            client = await runtime.get_client(role, server_key(server["host"], server["port"]))
+            resp = await client.post(f"{base_url}{path}")
+            resp.raise_for_status()
+        except Exception as e:
+            logger.error("%s failed for %s: %s", path, base_url, e)
+            failures.append(base_url)
+    if failures:
+        return JSONResponse(status_code=500, content={"failed": failures})
+    return Response(status_code=200)
+
+
+@app.post("/start_profile")
+async def start_profile(request: Request):
+    return await _broadcast_profile("/start_profile", request)
+
+
+@app.post("/stop_profile")
+async def stop_profile(request: Request):
+    return await _broadcast_profile("/stop_profile", request)
+
+
 @app.get("/healthcheck")
 async def healthcheck():
     return get_runtime().scheduler.healthcheck()
