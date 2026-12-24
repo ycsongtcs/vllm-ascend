@@ -1520,6 +1520,52 @@ async def reset_prefix_cache(request: Request):
     return Response(status_code=200)
 
 
+async def _broadcast_post(path: str, request: Request) -> Response:
+    """Forward a POST to every prefill and decode backend (best effort).
+
+    vLLM's /start_profile and /stop_profile are per-engine control endpoints.
+    The PD proxy is the only address the bench client knows, so without this
+    the profile call would hit the proxy (404) and no engine would ever record.
+    """
+    body = await request.body()
+    params = dict(request.query_params)
+    ct = request.headers.get("content-type", "application/json")
+    runtime = get_runtime()
+    await runtime.sync_clients()
+    snapshot = runtime.scheduler.get_snapshot()
+    backend_instances = [(ServerRole.PREFILL, server) for server in snapshot["prefill_instances"]] + [
+        (ServerRole.DECODE, server) for server in snapshot["decode_instances"]
+    ]
+    failures: list[str] = []
+    for role, server in backend_instances:
+        base_url = build_server_url(server["host"], server["port"])
+        try:
+            client = await runtime.get_client(role, server_key(server["host"], server["port"]))
+            resp = await client.post(
+                f"{base_url}{path}",
+                params=params,
+                content=body,
+                headers={"content-type": ct},
+            )
+            resp.raise_for_status()
+        except Exception as e:
+            logger.error("%s failed for %s: %s", path, base_url, e)
+            failures.append(base_url)
+    if failures:
+        return JSONResponse(status_code=500, content={"failed": failures})
+    return Response(status_code=200)
+
+
+@app.post("/start_profile")
+async def start_profile(request: Request):
+    return await _broadcast_post("/start_profile", request)
+
+
+@app.post("/stop_profile")
+async def stop_profile(request: Request):
+    return await _broadcast_post("/stop_profile", request)
+
+
 @app.get("/healthcheck")
 async def healthcheck():
     return get_runtime().scheduler.healthcheck()

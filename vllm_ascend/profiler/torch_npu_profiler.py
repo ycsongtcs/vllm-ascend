@@ -16,6 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import os
 from contextlib import suppress
 from typing import Any
 
@@ -47,14 +48,34 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
                 "additional_config.msmonitor_use_daemon and torch profiler cannot be enabled at the same time."
             )
 
+        # The defaults below reproduce upstream behavior. Some knobs are exposed
+        # through environment variables because the "Level1 + AIC pipe
+        # utilization + data simplification" combination exports only sampled
+        # summaries, which is insufficient for per-operator attribution.
+        level_name = os.environ.get("VLLM_ASCEND_PROFILER_LEVEL", "Level1")
+        aic_name = os.environ.get("VLLM_ASCEND_PROFILER_AIC_METRICS", "PipeUtilization")
+        data_simplification = os.environ.get("VLLM_ASCEND_PROFILER_DATA_SIMPLIFICATION", "1") != "0"
+
+        try:
+            profiler_level = getattr(torch_npu.profiler.ProfilerLevel, level_name)
+        except AttributeError as exc:
+            raise RuntimeError(f"Unknown VLLM_ASCEND_PROFILER_LEVEL: {level_name}") from exc
+        if aic_name.lower() == "none":
+            aic_metrics = torch_npu.profiler.AiCMetrics.AiCoreNone
+        else:
+            try:
+                aic_metrics = getattr(torch_npu.profiler.AiCMetrics, aic_name)
+            except AttributeError as exc:
+                raise RuntimeError(f"Unknown VLLM_ASCEND_PROFILER_AIC_METRICS: {aic_name}") from exc
+
         experimental_config = torch_npu.profiler._ExperimentalConfig(
             export_type=torch_npu.profiler.ExportType.Text,
-            profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+            profiler_level=profiler_level,
             msprof_tx=False,
-            aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
+            aic_metrics=aic_metrics,
             l2_cache=False,
             op_attr=False,
-            data_simplification=True,
+            data_simplification=data_simplification,
             record_op_args=False,
             gc_detect_threshold=None,
         )
